@@ -260,18 +260,26 @@ func (c *dbCache[T]) OnRefreshError(handler func(err error, consecutiveFailures 
 	c.mutex.Unlock()
 }
 
-// getDbStaleCheckValue builds and executes the fingerprint query over DB_CACHE_LOG
+func cacheLogTable(database, schema string) string {
+	if schema == "" {
+		return "CACHE_LOG"
+	}
+	if database == "" {
+		return strings.ToUpper(schema) + ".CACHE_LOG"
+	}
+	return strings.ToUpper(database + "." + schema + ".CACHE_LOG")
+}
+
+func (t SnowflakeTable) qualifiedName(database string) string {
+	return strings.ToUpper(database + "." + t.Schema + "." + t.Table)
+}
+
+// getDbStaleCheckValue builds and executes the fingerprint query over CACHE_LOG
 // for the configured set of monitored tables.
 func (c *dbCache[T]) getDbStaleCheckValue() (*string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	// Build fully-qualified CACHE_LOG reference
-	logTable := "CACHE_LOG"
-	if c.logSchema != "" && c.logDatabase != "" {
-		logTable = fmt.Sprintf("%s.%s.CACHE_LOG", strings.ToUpper(c.logDatabase), strings.ToUpper(c.logSchema))
-	} else if c.logSchema != "" {
-		logTable = fmt.Sprintf("%s.CACHE_LOG", strings.ToUpper(c.logSchema))
-	}
+	logTable := cacheLogTable(c.logDatabase, c.logSchema)
 
 	// Generate base SQL (uses unqualified CACHE_LOG) and then qualify it
 	base := generateStaleCheckSQL(c.monitoredTables)
@@ -643,9 +651,8 @@ func generateStaleCheckSQL(monitoredTables []string) string {
 	return b.String()
 }
 
-// registerStreamsForTables calls the Snowflake REGISTERCACHETABLE procedure
-// for each monitored table, to create per-table Streams used by the heartbeat.
-// Procedure signature: REGISTERCACHETABLE(DB_NAME, SCHEMA_NAME, TABLE_NAME)
+// registerStreamsForTables provisions only tables missing from CACHE_LOG.
+// Re-registering recreates the stream and discards unconsumed changes.
 func registerStreamsForTables(db *sql.DB, logger *log.Logger, logDatabase, logSchema string, tables []SnowflakeTable) error {
 	if logSchema == "" {
 		return nil
@@ -662,25 +669,35 @@ func registerStreamsForTables(db *sql.DB, logger *log.Logger, logDatabase, logSc
 		database = dbName
 	}
 
-	var procFQN string
+	check := fmt.Sprintf("SELECT 1 FROM %s WHERE table_name = ? LIMIT 1", cacheLogTable(database, logSchema))
+	procFQN := logSchema + ".REGISTERCACHETABLE"
 	if database != "" {
-		procFQN = fmt.Sprintf("%s.%s.REGISTERCACHETABLE", database, logSchema)
-	} else {
-		procFQN = fmt.Sprintf("%s.REGISTERCACHETABLE", logSchema)
+		procFQN = database + "." + procFQN
 	}
+	call := fmt.Sprintf("CALL %s(?, ?, ?)", procFQN)
 
 	for _, t := range tables {
+		fqn := t.qualifiedName(database)
+		var found int
+		err := db.QueryRowContext(ctx, check, fqn).Scan(&found)
+		if err == nil {
+			logger.Printf("stream for %s already registered", fqn)
+			continue
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			logger.Printf("warning: could not check registration for %s: %v (registering)", fqn, err)
+		}
+
 		schema := strings.ToUpper(t.Schema)
 		table := strings.ToUpper(t.Table)
-		call := fmt.Sprintf("CALL %s(?, ?, ?)", procFQN)
 		row := db.QueryRowContext(ctx, call, database, schema, table)
 		var result string
 		if err := row.Scan(&result); err != nil {
-			logger.Printf("warning: could not register stream for %s.%s.%s via %s: %v (continuing without auto-refresh)", database, schema, table, procFQN, err)
+			logger.Printf("warning: could not register stream for %s via %s: %v (continuing without auto-refresh)", fqn, procFQN, err)
 		} else if strings.Contains(result, "Failed") {
-			logger.Printf("warning: stream registration failed for %s.%s.%s: %s (continuing without auto-refresh)", database, schema, table, result)
+			logger.Printf("warning: stream registration failed for %s: %s (continuing without auto-refresh)", fqn, result)
 		} else {
-			logger.Printf("registered stream for %s.%s.%s via %s", database, schema, table, procFQN)
+			logger.Printf("registered stream for %s via %s", fqn, procFQN)
 		}
 	}
 	return nil
@@ -757,10 +774,7 @@ func createSnowflakeCacheQualified[T any](logger *log.Logger, db any, loadSQL st
 		if t.Table == "" {
 			continue
 		}
-		schema := strings.ToUpper(t.Schema)
-		table := strings.ToUpper(t.Table)
-		fqn := fmt.Sprintf("%s.%s.%s", strings.ToUpper(logDatabase), schema, table)
-		fqnTables = append(fqnTables, fqn)
+		fqnTables = append(fqnTables, t.qualifiedName(logDatabase))
 	}
 
 	cache := &dbCache[T]{

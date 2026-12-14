@@ -27,27 +27,7 @@ func TestCreateSnowflakeCache_SingleTable(t *testing.T) {
 	}
 	defer db.Close()
 
-	// Required schema/procedure checks
-	schemaQuery := "SELECT COUNT(*) FROM MY_DB.INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ?"
-	mock.ExpectQuery(regexp.QuoteMeta(schemaQuery)).
-		WithArgs("DB_CACHE").
-		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
-	procQuery := "SELECT COUNT(*) FROM MY_DB.INFORMATION_SCHEMA.PROCEDURES WHERE PROCEDURE_SCHEMA = ? AND PROCEDURE_NAME = ?"
-	mock.ExpectQuery(regexp.QuoteMeta(procQuery)).
-		WithArgs("DB_CACHE", "REGISTERCACHETABLE").
-		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
-
-	// Stream registration call
-	registerCall := "CALL MY_DB.DB_CACHE.REGISTERCACHETABLE(?, ?, ?)"
-	mock.ExpectQuery(regexp.QuoteMeta(registerCall)).
-		WithArgs("MY_DB", "PUBLIC", "API_KEYS").
-		WillReturnRows(sqlmock.NewRows([]string{"result"}).AddRow("OK"))
-
-	// Fingerprint query expectation: CACHE_LOG lives in MY_DB.DB_CACHE schema, and TABLE_NAME is DB.SCHEMA.TABLE.
-	fpQuery := "SELECT COUNT(*) || TO_VARCHAR(COALESCE(MAX(update_time), TO_TIMESTAMP_TZ('1980-01-01'))) AS ct FROM MY_DB.DB_CACHE.CACHE_LOG WHERE table_name = ?"
-	mock.ExpectQuery(regexp.QuoteMeta(fpQuery)).
-		WithArgs("MY_DB.PUBLIC.API_KEYS").
-		WillReturnRows(sqlmock.NewRows([]string{"ct"}).AddRow("fp1"))
+	expectCacheSetup(mock)
 
 	// Load SQL expectation
 	loadSQL := "SELECT 'u1' AS user_id, 1 AS id UNION ALL SELECT 'u1' AS user_id, 2 AS id UNION ALL SELECT 'u2' AS user_id, 3 AS id"
@@ -94,27 +74,7 @@ func TestSnowflakeCache_ForceRefresh(t *testing.T) {
 	}
 	defer db.Close()
 
-	// Required schema/procedure checks
-	schemaQuery := "SELECT COUNT(*) FROM MY_DB.INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ?"
-	mock.ExpectQuery(regexp.QuoteMeta(schemaQuery)).
-		WithArgs("DB_CACHE").
-		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
-	procQuery := "SELECT COUNT(*) FROM MY_DB.INFORMATION_SCHEMA.PROCEDURES WHERE PROCEDURE_SCHEMA = ? AND PROCEDURE_NAME = ?"
-	mock.ExpectQuery(regexp.QuoteMeta(procQuery)).
-		WithArgs("DB_CACHE", "REGISTERCACHETABLE").
-		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
-
-	// Stream registration call
-	registerCall := "CALL MY_DB.DB_CACHE.REGISTERCACHETABLE(?, ?, ?)"
-	mock.ExpectQuery(regexp.QuoteMeta(registerCall)).
-		WithArgs("MY_DB", "PUBLIC", "API_KEYS").
-		WillReturnRows(sqlmock.NewRows([]string{"result"}).AddRow("OK"))
-
-	// Initial fingerprint uses MY_DB.DB_CACHE and DB.SCHEMA.TABLE.
-	fpQuery := "SELECT COUNT(*) || TO_VARCHAR(COALESCE(MAX(update_time), TO_TIMESTAMP_TZ('1980-01-01'))) AS ct FROM MY_DB.DB_CACHE.CACHE_LOG WHERE table_name = ?"
-	mock.ExpectQuery(regexp.QuoteMeta(fpQuery)).
-		WithArgs("MY_DB.PUBLIC.API_KEYS").
-		WillReturnRows(sqlmock.NewRows([]string{"ct"}).AddRow("fp1"))
+	expectCacheSetup(mock)
 
 	// Initial load
 	loadSQL := "SELECT 'u1' AS user_id, 1 AS id"
@@ -128,9 +88,7 @@ func TestSnowflakeCache_ForceRefresh(t *testing.T) {
 	defer cache.Close()
 
 	// ForceRefresh should re-read fingerprint and reload
-	mock.ExpectQuery(regexp.QuoteMeta(fpQuery)).
-		WithArgs("MY_DB.PUBLIC.API_KEYS").
-		WillReturnRows(sqlmock.NewRows([]string{"ct"}).AddRow("fp2"))
+	expectFingerprint(mock, "fp2")
 
 	// Reload expectation
 	mock.ExpectQuery(regexp.QuoteMeta(loadSQL)).
@@ -258,6 +216,39 @@ func TestExtractKeyValue_Map(t *testing.T) {
 	}
 }
 
+const registrationQuery = "SELECT 1 FROM MY_DB.DB_CACHE.CACHE_LOG WHERE table_name = ? LIMIT 1"
+
+func TestRegisterStreamsForTables_OnlyMissingTables(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	mock.ExpectQuery(regexp.QuoteMeta(registrationQuery)).
+		WithArgs("MY_DB.PUBLIC.API_KEYS").
+		WillReturnRows(sqlmock.NewRows([]string{"1"}).AddRow(1))
+	mock.ExpectQuery(regexp.QuoteMeta(registrationQuery)).
+		WithArgs("MY_DB.DATA.API_KEYS").
+		WillReturnRows(sqlmock.NewRows([]string{"1"}))
+	mock.ExpectQuery(regexp.QuoteMeta("CALL MY_DB.DB_CACHE.REGISTERCACHETABLE(?, ?, ?)")).
+		WithArgs("MY_DB", "DATA", "API_KEYS").
+		WillReturnRows(sqlmock.NewRows([]string{"result"}).AddRow("OK"))
+
+	var logs strings.Builder
+	tables := []SnowflakeTable{{Schema: "public", Table: "api_keys"}, {Schema: "data", Table: "api_keys"}}
+	if err := registerStreamsForTables(db, log.New(&logs, "", 0), "my_db", "DB_CACHE", tables); err != nil {
+		t.Fatal(err)
+	}
+	// Registration errors are logged, so an unexpected CALL must also fail this test.
+	if strings.Contains(logs.String(), "warning") || strings.Count(logs.String(), "already registered") != 1 {
+		t.Errorf("unexpected registration log: %s", logs.String())
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // expectCacheSetup registers the queries every cache constructor runs before its
 // initial load: prerequisite checks, stream registration, and the first fingerprint.
 func expectCacheSetup(mock sqlmock.Sqlmock) {
@@ -269,6 +260,9 @@ func expectCacheSetup(mock sqlmock.Sqlmock) {
 	mock.ExpectQuery(regexp.QuoteMeta(procQuery)).
 		WithArgs("DB_CACHE", "REGISTERCACHETABLE").
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectQuery(regexp.QuoteMeta(registrationQuery)).
+		WithArgs("MY_DB.PUBLIC.API_KEYS").
+		WillReturnRows(sqlmock.NewRows([]string{"1"}))
 	registerCall := "CALL MY_DB.DB_CACHE.REGISTERCACHETABLE(?, ?, ?)"
 	mock.ExpectQuery(regexp.QuoteMeta(registerCall)).
 		WithArgs("MY_DB", "PUBLIC", "API_KEYS").
