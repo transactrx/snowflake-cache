@@ -78,7 +78,9 @@ CREATE TABLE IF NOT EXISTS MY_DATABASE.DB_CACHE.CACHE_LOG (
 Cache invalidation is handled automatically via Snowflake Streams + Task. The library handles most of this for you:
 
 **What the library does automatically:**
-- The library automatically creates Streams for your monitored tables on first cache creation (enabled by default)
+- By default, the library checks `DB_CACHE.CACHE_LOG` for each monitored table's fully qualified name (`DATABASE.SCHEMA.TABLE`). It calls `REGISTERCACHETABLE` only if no row exists.
+- For an existing row, the library logs `already registered` and leaves the stream and task intact. This preserves pending changes and avoids triggering reloads in other processes on restart.
+- The database's daily `CACHE_MONITOR` repairs broken or stale streams. Restarting the application skips these repairs.
 - The database used for CACHE_LOG and REGISTERCACHETABLE is the same database as your monitored tables
 - The library validates that the `DB_CACHE` schema and `REGISTERCACHETABLE` procedure exist before creating the cache
 - To disable automatic stream registration, set `export DB_CACHE_SF_REGISTER_STREAMS=false`
